@@ -1,25 +1,19 @@
 package main
 
 import (
-	"context"
 	"embed"
 	"fmt"
 	"html/template"
 	"io/fs"
-	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"runtime"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/xbt/godeniter"
+	"github.com/xbt/godeniter/boot"
 	"github.com/xbt/godeniter/daemon"
 	"github.com/xbt/godeniter/middleware"
 	"github.com/xbt/godeniter/session"
-	"github.com/xbt/godeniter/tray"
 	"godeniter-starter/app/controllers"
 	appMiddleware "godeniter-starter/app/middleware"
 	"godeniter-starter/app/services"
@@ -157,125 +151,19 @@ func setupApp(cfg *config.Config) *godeniter.Engine {
 }
 
 func main() {
-	// macOS 严格要求所有 AppKit GUI 必须在主操作系统线程 (Thread 0) 执行，必须在 main 首行锁定
-	runtime.LockOSThread()
-
-	// 0. 若当前通过 macOS .app Bundle 启动，自动将工作目录修正为 .app 所在同级目录
-	if exe, err := os.Executable(); err == nil {
-		if strings.Contains(exe, ".app/Contents/MacOS") {
-			appDir := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(exe))))
-			_ = os.Chdir(appDir)
-		}
-	}
-
-	// 若当前为 Windows GUI 模式且用户从现有终端 (CMD/PowerShell) 启动，自动挂载父级控制台输入输出
-	tray.AttachConsole()
-
-	// 1. 动态加载应用配置 (优先读取本地 config.json，不存在则自动生成；支持环境变量覆盖)
+	boot.Prepare()
 	cfg := config.LoadConfig()
-
-	// 2. 初始化应用引擎
 	app := setupApp(cfg)
-
-	// 3. 命令行参数与运行模式判定:
-	// - 显式子命令:
-	//     tray: 强制桌面系统托盘模式 (Win32 原生自动隐藏黑框，macOS 顶部状态栏常驻)
-	//     console / run: 显式前台控制台调试模式 (输出彩色 ASCII Banner 与实时请求日志)
-	//     start / stop / restart / status: 后台守护进程管理器接管
-	// - 无参数直接运行 (如 Windows / macOS 桌面双击):
-	//     默认以系统托盘模式启动，Win32 原生自动隐藏黑框！
-	cmd := ""
-	if len(os.Args) > 1 {
-		cmd = strings.ToLower(os.Args[1])
-	}
-
-	isTrayMode := false
-	switch cmd {
-	case "tray":
-		isTrayMode = true
-	case "console", "run":
-		isTrayMode = false
-	case "start", "stop", "restart", "status":
-		isTrayMode = false
-	default:
-		// 如果文件名包含 tray (如 app_tray.exe)，或在具备图形界面的操作系统 (Windows / macOS) 下双击无参数运行，默认进入系统托盘模式
-		if strings.Contains(strings.ToLower(os.Args[0]), "tray") || runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-			isTrayMode = true
-		} else {
-			isTrayMode = false
-		}
-	}
-
-	if isTrayMode {
-		webURL := "http://127.0.0.1" + cfg.App.Port
-
-		// 1. 同步预检并监听网络端口，若遇端口冲突立即友好提示杀进程方案并退出 (不弹窗，直接输出控制台)
-		ln, err := net.Listen("tcp", cfg.App.Port)
-		if err != nil {
-			portNum := strings.TrimPrefix(cfg.App.Port, ":")
-			fmt.Println("\n" + strings.Repeat("=", 78))
-			fmt.Printf("❌ 【端口被占用】服务启动失败: 端口 %s 已被占用！\n", cfg.App.Port)
-			fmt.Printf(">> 详细底层错误: %v\n", err)
-			fmt.Println(">> 💡 解决方案 (一键释放端口并杀掉冲突进程):")
-			if runtime.GOOS == "windows" {
-				fmt.Printf("   👉 Windows CMD 终端执行:        for /f \"tokens=5\" %%a in ('netstat -aon ^| findstr :%s') do taskkill /f /pid %%a\n", portNum)
-				fmt.Printf("   👉 Windows PowerShell 终端执行:  Stop-Process -Id (Get-NetTCPConnection -LocalPort %s).OwningProcess -Force\n", portNum)
-			} else {
-				fmt.Printf("   👉 macOS/Linux 终端执行:         kill -9 $(lsof -ti :%s -sTCP:LISTEN)\n", portNum)
-			}
-			fmt.Printf("   👉 或者修改 config.json 中的 \"port\": \":8081\" 更换为其它未占用端口\n")
-			fmt.Println(strings.Repeat("=", 78) + "\n")
-
-			os.Exit(1)
-		}
-
-		// 打印经典 ASCII 艺术字横幅与本地/局域网访问地址
-		godeniter.PrintBanner(cfg.App.Port)
-
-		// 2. 将自身 PID 写入文件，方便与 daemon stop / start 统一管理
-		pid := os.Getpid()
-		_ = os.WriteFile(cfg.App.PIDFile, []byte(strconv.Itoa(pid)), 0644)
-		defer func() {
-			_ = os.Remove(cfg.App.PIDFile)
-		}()
-
-		// 3. 异步启动 Web 服务
-		srv := &http.Server{
-			Handler: app,
-		}
-		go func() {
-			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				fmt.Printf(">> [ERROR] Web 服务运行异常: %v\n", err)
-			}
-		}()
-
-		// 4. 主线程运行跨平台桌面托盘、状态栏与 Dock 菜单 (阻塞至用户退出)
-		_ = tray.Run(tray.Options{
-			Title:       "Godeniter",
-			Tooltip:     fmt.Sprintf("%s (%s)", cfg.App.Name, cfg.App.Port),
-			IconBytes:   appIcoBytes,
-			URL:         webURL,
-			AppDir:      tray.GetExecutableDir(),
-			Version:     "v1.0.0",
-			Port:        cfg.App.Port,
-			HideConsole: true,
-			OnExit: func() {
-				fmt.Println("\n>> [TRAY] 收到退出指令，正在安全平滑关闭 Web 服务...")
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				_ = srv.Shutdown(ctx)
-				_ = os.Remove(cfg.App.PIDFile)
-				fmt.Println(">> [TRAY] 服务已成功安全停止。")
-			},
-		})
-		return
-	}
-
-	// 4. 由守护进程管理器统一接管服务启动与生命周期指令 (支持 start/stop/restart/status 与后台静默运行)
-	_ = daemon.Run(app, cfg.App.Port, daemon.Config{
-		Daemon:  cfg.App.Daemon,
-		PIDFile: cfg.App.PIDFile,
-		LogFile: cfg.App.LogFile,
+	_ = boot.Run(app, boot.Options{
+		Addr:      cfg.App.Port,
+		Title:     "Godeniter",
+		Tooltip:   fmt.Sprintf("%s (%s)", cfg.App.Name, cfg.App.Port),
+		Version:   "v1.0.0",
+		IconBytes: appIcoBytes,
+		Daemon: daemon.Config{
+			Daemon:  cfg.App.Daemon,
+			PIDFile: cfg.App.PIDFile,
+			LogFile: cfg.App.LogFile,
+		},
 	})
-
 }
